@@ -16,7 +16,7 @@ export -f run_one
 {
     echo "test_escape.py"
     echo "test_network.py"
-    for file in test_limits.py test_tools.py; do
+    for file in test_limits.py test_cleanup.py test_tools.py; do
         class=$(grep -oP '^class \K\w+' $file)
         grep -oP 'def \Ktest_\w+' $file | sed "s/^/$file $class./"
     done

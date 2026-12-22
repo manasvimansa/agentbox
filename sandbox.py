@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
@@ -19,7 +20,8 @@ MAX_WORKSPACE_BYTES = 100_000_000   # total size of one workspace
 MAX_ONE_FILE_BYTES = 20_000_000     # enforced by the kernel (ulimit)
 MAX_REPLY_BYTES = 2_000_000         # most we read back from one docker command
 DOCKER_TIMEOUT = 20                 # for commands that should be quick
-CLEANUP_TIMEOUT = 4                 # must fit in the 5 seconds after a run
+CLEANUP_SECONDS = 20                # for all cleanup together ...
+CLEANUP_AFTER_DEADLINE = 4          # ... but a run may end at most 5 s late
 
 HELPER = ["/usr/local/bin/python3", "-I", "/opt/agentbox/container_helper.py"]
 
@@ -45,14 +47,17 @@ class Sandbox:
     def __init__(self, workspace_files, deadline):
         self.run_id = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
         self.container = "agentbox-" + self.run_id
-        self.workspace = RUNS_DIR / self.run_id / "workspace"
+        self.workspace = None       # a Path once the folder exists
         self.files = workspace_files
         self.deadline = deadline
-        self.dead_reason = None     # set once the container is gone
+        self.dead_reason = None     # set once the container may not be used
+        self.container_gone = False # set once we checked that it is removed
+        self.cleanup_warnings = []  # problems that must not hide the result
 
     def __enter__(self):
         try:
-            create_workspace(self.workspace, self.files)
+            self.workspace = make_workspace_folder(self.run_id)
+            fill_workspace(self.workspace, self.files)
             self._start_container()
         except BaseException:       # also on Ctrl-C: never leave a container
             self.close()
@@ -63,17 +68,57 @@ class Sandbox:
         self.close()
 
     def close(self):
-        """Remove the container, then make the workspace safe to look at."""
-        self.kill("the run is over")
-        if self.workspace.exists():
-            remove_unsafe_files(self.workspace)
+        """Remove the container, then make the workspace safe to look at.
 
-    def kill(self, reason):
-        self.dead_reason = self.dead_reason or reason
+        Never raises: a cleanup problem becomes a warning, so that it cannot
+        hide how the run itself ended.
+        """
+        end = self._cleanup_end()
+        self.kill("the run is over", end)
+        if self.workspace is None:
+            return
+        if not self.container_gone:
+            # The agent may still be changing files under our hands.
+            self.cleanup_warnings.append(
+                "workspace not cleaned, because the container may still run")
+            return
         try:
-            run_docker(["rm", "--force", self.container], CLEANUP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            pass    # process 1 in the container also stops by itself
+            remove_unsafe_files(self.workspace, end)
+        except Exception as error:
+            self.cleanup_warnings.append(f"workspace not cleaned: {error}")
+
+    def kill(self, reason, end=None):
+        """Remove the container and check that it is gone. Never raises."""
+        self.dead_reason = self.dead_reason or reason
+        if self.container_gone:
+            return
+        end = end or self._cleanup_end()
+        problem = None      # the first thing that went wrong says the most
+        for tries_left in (2, 1):
+            # The first try gets half of the time, the second the rest.
+            now = time.monotonic()
+            try_end = now + (end - now) / tries_left
+            try:
+                run_docker(["rm", "--force", self.container], try_end - now)
+                # A busy docker may still be removing it, so look a few times.
+                while time.monotonic() < try_end:
+                    if not container_exists(self.container,
+                                            try_end - time.monotonic()):
+                        self.container_gone = True
+                        return
+                    problem = problem or "it still exists after docker rm"
+                    time.sleep(0.2)
+            except Exception as error:
+                problem = problem or str(error)
+        # Its process 1 also stops by itself, soon after the deadline.
+        self.cleanup_warnings.append(
+            f"container {self.container} was not removed: {problem}")
+
+    def _cleanup_end(self):
+        """All cleanup shares one end time, also when it happens in two parts
+        (kill at the deadline, then close)."""
+        return min(time.monotonic() + CLEANUP_SECONDS,
+                   self.deadline + CLEANUP_AFTER_DEADLINE)
 
     def _time_left(self):
         left = self.deadline - time.monotonic()
@@ -215,15 +260,41 @@ def run_docker(args, timeout, stdin=b"", with_errors=False, while_waiting=None):
     return process.returncode, bytes(kept)
 
 
+def container_exists(name, timeout):
+    """Ask docker. Raises if docker gives no clear answer."""
+    code, output = run_docker(
+        ["ps", "--all", "--quiet", "--filter", f"name=^/{name}$"], timeout,
+        with_errors=True)
+    if code != 0:
+        raise SandboxError("docker ps failed: "
+                           + output.decode(errors="replace").strip())
+    return output.strip() != b""
+
+
 # ---------- workspace folder ----------
 
-def create_workspace(workspace, files):
-    """Make the folder and its first files. File names are not trusted."""
+def make_workspace_folder(run_id):
+    """Make an empty folder that only this user can open."""
+    try:
+        workspace = RUNS_DIR / run_id / "workspace"
+        workspace.mkdir(parents=True, mode=0o700)
+        return workspace
+    except OSError:
+        pass    # for example a read-only checkout: use a private temp folder
+    try:
+        workspace = Path(tempfile.mkdtemp(prefix="agentbox-")) / "workspace"
+        workspace.mkdir(mode=0o700)
+        return workspace
+    except OSError as error:
+        raise SandboxError(f"cannot create a workspace folder: {error}")
+
+
+def fill_workspace(workspace, files):
+    """Create the first files. File names are not trusted."""
     if not isinstance(files, dict):
         raise SandboxError("workspace_files must be an object")
     if len(files) > MAX_FILES:
         raise SandboxError("too many workspace_files")
-    workspace.mkdir(parents=True, mode=0o700)
     total = 0
     for name, content in files.items():
         path = PurePosixPath(name)
@@ -278,10 +349,11 @@ def check_workspace_size(workspace):
         on_error(error if isinstance(error, OSError) else OSError(0, "too deep"))
 
 
-def remove_unsafe_files(workspace):
+def remove_unsafe_files(workspace, end):
     """After a run: delete symlinks that could lead outside, pipes and sockets.
 
     The container must be gone, so that nothing changes while we work.
+    end is the time.monotonic() value at which we must stop.
 
     A symlink may stay only if it is relative and has no "..". When all links
     are like that, even a chain of links cannot leave the workspace. We never
@@ -301,7 +373,7 @@ def remove_unsafe_files(workspace):
     ]
     for command in commands:
         # LC_ALL=C: treat names as plain bytes, so odd bytes cannot dodge "*".
-        result = subprocess.run(command, timeout=CLEANUP_TIMEOUT,
+        result = subprocess.run(command, timeout=max(end - time.monotonic(), 0),
                                 env={**os.environ, "LC_ALL": "C"},
                                 stderr=subprocess.DEVNULL)
     if result.returncode != 0:

@@ -1,6 +1,5 @@
 """Things shared by the test files."""
 import os
-import subprocess
 import sys
 import time
 import unittest
@@ -25,10 +24,7 @@ def python(code):
 
 
 def container_exists(box):
-    result = subprocess.run(
-        ["docker", "ps", "--all", "--quiet", "--filter", f"name={box.container}"],
-        capture_output=True, text=True, check=True, timeout=20)
-    return result.stdout.strip() != ""
+    return sandbox.container_exists(box.container, 20)
 
 
 class SandboxTest(unittest.TestCase):
@@ -41,6 +37,7 @@ class SandboxTest(unittest.TestCase):
     def assert_clean(self, box):
         """After a run: no container, and only plain files and folders or
         symlinks that stay inside."""
+        self.assertEqual(box.cleanup_warnings, [])
         self.assertFalse(container_exists(box), "container left behind")
         root = str(box.workspace)
         for folder, folders, files in os.walk(root):
