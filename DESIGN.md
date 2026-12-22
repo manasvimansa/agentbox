@@ -128,4 +128,4 @@ In priority order:
 
 ---
 
-Word count: ~760 words.
+Word count: 1039 words.
