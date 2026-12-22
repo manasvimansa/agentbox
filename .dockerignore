@@ -1,2 +1,3 @@
 # Send nothing from the repo to the image build unless it is listed here.
 *
+!container_helper.py

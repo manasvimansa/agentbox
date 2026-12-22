@@ -9,5 +9,10 @@ FROM python:3.12-slim-bookworm
 # Do not leave __pycache__ folders in the agent's workspace.
 ENV PYTHONDONTWRITEBYTECODE=1
 
+# The program that carries out tool calls. It lives outside the workspace and is
+# read-only for the agent. chmod makes it readable for any user id.
+COPY container_helper.py /opt/agentbox/container_helper.py
+RUN chmod -R a+rX /opt/agentbox
+
 # The run's own workspace folder gets mounted here.
 WORKDIR /workspace

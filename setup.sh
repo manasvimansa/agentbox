@@ -13,7 +13,9 @@ as_root() {
     if [ "$(id -u)" -eq 0 ]; then
         "$@"
     else
-        sudo -n "$@" || fail "this needs root: run 'sudo -v' first, then ./setup.sh again"
+        sudo -n true 2>/dev/null \
+            || fail "this needs root: run 'sudo -v' first, then ./setup.sh again"
+        sudo -n "$@"
     fi
 }
 
