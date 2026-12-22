@@ -7,8 +7,6 @@ cd "$(dirname "$0")/.."
 
 inside=$(cat <<'INSIDE'
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq sudo python3 >/dev/null 2>&1
 if /usr/bin/python3 -c "import yaml" 2>/dev/null; then echo "FAIL: PyYAML already there"; exit 1; fi
 
 # Stand-in for docker. "docker info" only works as root, like for a user who is
@@ -54,10 +52,17 @@ esac && echo PASS
 INSIDE
 )
 
+# Ubuntu plus the two things our scenarios need. Docker keeps this image, so
+# only the first run has to download it.
+docker build -q -t agentbox-setup-test - >/dev/null <<'BASE' || exit 1
+FROM ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo python3
+BASE
+
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 for scenario in installs no-sudo bad-source; do
-    docker run --rm -v "$PWD:/repo:ro" ubuntu:24.04 \
+    docker run --rm -v "$PWD:/repo:ro" agentbox-setup-test \
         bash -c "$inside" _ $scenario >"$logs/$scenario" 2>&1 </dev/null &
 done
 wait
