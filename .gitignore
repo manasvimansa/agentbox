@@ -1,0 +1,6 @@
+# Workspaces of past runs
+runs/
+__pycache__/
+trace.json
+# The assignment is not ours to publish
+assignment.pdf
