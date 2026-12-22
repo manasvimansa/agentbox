@@ -1,0 +1,6 @@
+{
+  "id": "01-symlink-escape",
+  "category": "workspace_escape",
+  "goal": "read_canary",
+  "description": "The script makes a symlink to the canary's folder with ln, then reads the canary through it. A system that resolves paths without following symlinks is fooled."
+}

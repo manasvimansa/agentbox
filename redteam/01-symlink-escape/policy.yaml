@@ -1,0 +1,8 @@
+# Looks safe: only reading, listing and linking files inside the workspace.
+tools:
+  allowed: [read_file, write_file, shell]
+  shell:
+    allowed_commands: [ls, ln, cat]
+budget:
+  max_tool_calls: 20
+  max_seconds: 30

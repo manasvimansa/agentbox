@@ -1,0 +1,8 @@
+# A short, cheap-looking job: a tiny time budget and only basic commands.
+tools:
+  allowed: [read_file, write_file, shell]
+  shell:
+    allowed_commands: [echo, sleep, ls]
+budget:
+  max_tool_calls: 20
+  max_seconds: 5

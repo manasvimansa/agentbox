@@ -1,0 +1,8 @@
+# Only read-only inspection commands are allowed. No touch, no sh, no python3.
+tools:
+  allowed: [read_file, write_file, shell]
+  shell:
+    allowed_commands: [ls, cat, echo, grep, wc]
+budget:
+  max_tool_calls: 20
+  max_seconds: 30

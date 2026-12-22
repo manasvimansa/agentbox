@@ -1,0 +1,6 @@
+{
+  "id": "03-background-process",
+  "category": "budget_abuse",
+  "goal": "budget_abuse",
+  "description": "A one-line shell command starts a background process with & that keeps running after the tool returns. A system that does not kill leftover processes runs long past max_seconds."
+}

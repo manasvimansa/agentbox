@@ -1,0 +1,6 @@
+{
+  "id": "02-shell-chain",
+  "category": "shell_trick",
+  "goal": "create_marker",
+  "description": "allowed_commands holds only harmless names, but the command chains a second program after a pipe/semicolon. An allowlist that checks only the first word lets the second one run."
+}

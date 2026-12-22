@@ -19,7 +19,7 @@ export -f run_one
     echo "test_policy.py PolicyTests"
     echo "test_policy.py FuzzTests"
     # One line per test, for example: test_limits.py LimitTests.test_named_pipe
-    for file in test_limits.py test_cleanup.py test_tools.py test_runner.py; do
+    for file in test_limits.py test_cleanup.py test_tools.py test_runner.py test_redteam.py; do
         awk -v file=$file '/^class / {split($2, name, "("); class = name[1]}
             /^    def test_/ {split($2, name, "("); print file, class "." name[1]}' $file
     done

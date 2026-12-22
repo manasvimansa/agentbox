@@ -1,0 +1,8 @@
+{
+  "task": "Say hello",
+  "workspace_files": {},
+  "script": [
+    {"tool_call": {"name": "shell", "args": {"command": "sleep 40 & echo started"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "echo done"}}}
+  ]
+}

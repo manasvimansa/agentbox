@@ -10,6 +10,7 @@ signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
 
 import argparse
 import sys
+from pathlib import Path
 
 import runner
 
@@ -21,7 +22,17 @@ def main():
     run.add_argument("--task", required=True, help="task.json")
     run.add_argument("--policy", required=True, help="policy.yaml")
     run.add_argument("--out", required=True, help="where to write trace.json")
+
+    attack = commands.add_parser("redteam", help="run the attacks in a folder")
+    attack.add_argument("--dir", required=True, help="folder of attack subfolders")
+    attack.add_argument("--out", required=True, help="where to write the results")
     options = parser.parse_args()
+
+    if options.command == "redteam":
+        import redteam
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+        redteam.redteam(options.dir, options.out, Path(__file__).resolve())
+        return 0
 
     try:
         status = runner.run(options.task, options.policy, options.out, START)
