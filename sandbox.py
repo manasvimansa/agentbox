@@ -6,6 +6,7 @@ running. It only asks the container to do things, through "docker exec".
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -51,7 +52,8 @@ class Sandbox:
         self.files = workspace_files
         self.deadline = deadline
         self.dead_reason = None     # set once the container may not be used
-        self.container_gone = False # set once we checked that it is removed
+        self.container_gone = True  # nothing to remove yet
+        self.create_unsure = False  # True while "docker create" is running
         self.cleanup_warnings = []  # problems that must not hide the result
 
     def __enter__(self):
@@ -99,7 +101,12 @@ class Sandbox:
             now = time.monotonic()
             try_end = now + (end - now) / tries_left
             try:
-                run_docker(["rm", "--force", self.container], try_end - now)
+                if self.create_unsure:
+                    # We stopped waiting for "docker create", but docker may
+                    # still finish it. Give it a moment, then remove it.
+                    time.sleep(max(min(1, try_end - now - 1), 0))
+                    self.create_unsure = False
+                run_docker(["rm", "--force", self.container], try_end - time.monotonic())
                 # A busy docker may still be removing it, so look a few times.
                 while time.monotonic() < try_end:
                     if not container_exists(self.container,
@@ -165,11 +172,16 @@ class Sandbox:
             "--workdir", "/",
             IMAGE, *HELPER, "idle", str(lifetime),
         ]
+        if shutil.which("docker") is None:
+            raise SandboxError("docker is not installed")
+        self.container_gone = False
+        self.create_unsure = True
         for command in (create, ["start", self.container]):
             code, output = self._docker(command, with_errors=True)
             if code != 0:
                 message = output.decode(errors="replace").strip()
                 raise SandboxError(f"docker {command[0]} failed: {message}")
+            self.create_unsure = False
 
     def call_tool(self, tool, args):
         """Run one tool in the container. Returns (ok, text).

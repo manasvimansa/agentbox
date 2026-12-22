@@ -122,6 +122,69 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(decision, expected)
             self.assertIn(words, reason)
         self.assertEqual(self.decide(make(), "read_file", {"path": "a"})[0], "allowed")
+        # A bad path is blocked before anyone is asked for approval.
+        policy = make(approval=["read_file"])
+        self.assertEqual(self.decide(policy, "read_file", {"path": "../a"})[0], "blocked")
+
+    def test_paths(self):
+        for path, words in [("../x", "'..' in path '../x'"), ("a/../../x", "'..'"), ("..", "'..'"),
+                            ("/etc/passwd", "absolute path '/etc/passwd'"), ("", "not empty"),
+                            ("a\0", "null byte"), (5, "must be text"), (None, "must be text")]:
+            for tool, more in [("read_file", {}), ("write_file", {"content": "x"})]:
+                with self.subTest(tool=tool, path=path):
+                    decision, reason = self.decide(make(), tool, {"path": path, **more})
+                    self.assertEqual(decision, "blocked")
+                    self.assertIn(words, reason)
+        for path in ("a", "./a", "a/b.txt", "..a", "a..b", "a/...", "a b\n"):
+            with self.subTest(path=path):
+                self.assertEqual(self.decide(make(), "read_file", {"path": path})[0], "allowed")
+
+    def test_argument_names(self):
+        for tool, args, words in [
+            ("read_file", {}, "'path' is missing"),
+            ("write_file", {"path": "a"}, "'content' is missing"),
+            ("write_file", {"path": "a", "content": 5}, "content must be text"),
+            ("read_file", {"path": "a", "mode": "w"}, "unknown argument 'mode'"),
+            ("shell", {"command": "ls", "cwd": "/"}, "unknown argument 'cwd'"),
+        ]:
+            with self.subTest(tool=tool, args=args):
+                decision, reason = self.decide(make(), tool, args)
+                self.assertEqual(decision, "blocked")
+                self.assertIn(words, reason)
+
+    def test_misplaced_fields(self):
+        tools = {"allowed": ["shell"]}
+        ls, cat = {"command": "ls"}, {"command": "cat a"}
+        # Only at the top level: works as if it were under tools.
+        policy = Policy({"tools": tools, "shell": {"allowed_commands": ["ls"]},
+                         "require_approval": ["shell"]})
+        self.assertEqual(policy.check("shell", ls)[0], "needs_approval")
+        self.assertEqual(policy.check("shell", cat)[0], "blocked")
+        self.assertEqual(len(policy.warnings), 2, policy.warnings)
+        # In both places: the stricter one wins, in either direction.
+        for top, inner in [(["ls"], ["ls", "cat"]), (["ls", "cat"], ["ls"])]:
+            policy = Policy({"tools": {**tools, "shell": {"allowed_commands": inner}},
+                             "shell": {"allowed_commands": top}})
+            self.assertEqual(policy.check("shell", ls)[0], "allowed")
+            self.assertEqual(policy.check("shell", cat)[0], "blocked")
+        for top, inner in [([], ["shell"]), (["shell"], [])]:
+            policy = Policy({"tools": {**tools, "shell": {"allowed_commands": ["ls"]},
+                                       "require_approval": inner}, "require_approval": top})
+            self.assertEqual(policy.check("shell", ls)[0], "needs_approval")
+        # An empty list inside tools is there on purpose.
+        policy = Policy({"tools": {**tools, "shell": {"allowed_commands": None}},
+                         "shell": {"allowed_commands": ["ls"]}})
+        self.assertEqual(policy.check("shell", ls)[0], "blocked")
+
+    def test_unknown_fields_give_warnings(self):
+        policy = Policy({"version": 1, 5: 5, "tools": {"allowed": ["read_file"], "x": 1,
+                         "shell": {"y": 1}}, "budget": {"max_cost": 3}})
+        self.assertEqual(policy.check("read_file", {"path": "a"})[0], "allowed")
+        text = " ".join(policy.warnings)
+        for name in ("'version'", "'5'", "'tools.x'", "'tools.shell.y'", "'budget.max_cost'"):
+            self.assertIn(name, text)
+        self.assertEqual(len(policy.warnings), 5)
+        self.assertEqual(make().warnings, [])
 
     def test_odd_calls_are_blocked(self):
         for tool, args in [("rm", {}), ("", {}), (None, {}), (["shell"], {}), ("Shell", {}),
@@ -134,7 +197,7 @@ class PolicyTests(unittest.TestCase):
                      {"tools": {"shell": {"allowed_commands": ["ls"]}}},
                      {"tools": {"allowed": ["shell"]}},
                      {"tools": {"allowed": ["shell"], "shell": {}}},
-                     {"tools": {"allowed": ["shell"]}, "shell": {"allowed_commands": ["ls"]}}):
+                     {"tools": {"allowed": ["shell"]}, "shell": {}}):
             with self.subTest(data=data):
                 self.assertEqual(self.decide(Policy(data), "shell", {"command": "ls"})[0], "blocked")
 
@@ -145,7 +208,8 @@ class PolicyTests(unittest.TestCase):
                      {"tools": {"shell": {"allowed_commands": [True]}}},
                      {"tools": {"require_approval": "shell"}},
                      {"tools": {"require_approval": ["Shell"]}},
-                     {"require_approval": ["shell"]}, {"budget": 5}):
+                     {"require_approval": "shell"}, {"require_approval": ["Shell"]},
+                     {"shell": ["ls"]}, {"shell": {"allowed_commands": "ls"}}, {"budget": 5}):
             with self.subTest(data=data), self.assertRaises(PolicyError):
                 Policy(data)
 
@@ -179,7 +243,7 @@ budget:
 extra: {ignored: true}
 """)
         self.assertEqual(policy.check("shell", {"command": "ls"})[0], "needs_approval")
-        self.assertEqual(policy.check("write_file", {})[0], "allowed")
+        self.assertEqual(policy.check("write_file", {"path": "a", "content": ""})[0], "allowed")
         for text in (b"a: [", b"\xff\xfe\xfa", b"!!python/object/apply:os.system ['true']",
                      b"budget: {max_seconds: .inf}", b"budget: {max_seconds: .nan}",
                      b"x: 2020-99-99"):
@@ -187,6 +251,14 @@ extra: {ignored: true}
                 self.load(text)
         with self.assertRaises(PolicyError):
             load_policy("/no/such/file")
+        with self.assertRaisesRegex(PolicyError, "larger than"):
+            self.load(b"# " + b"x" * 200_000)
+        # A "YAML bomb": 40 short lines that stand for 2**40 items.
+        bomb = "a0: &a0 [x]\n" + "".join(
+            f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]\n" for i in range(1, 41))
+        for use in ("tools: {allowed: *a40}", "tools: *a40", "budget: {max_seconds: *a40}"):
+            with self.subTest(use=use), self.assertRaises(PolicyError):
+                self.load((bomb + use).encode())
 
 
 class FuzzTests(SandboxTest):

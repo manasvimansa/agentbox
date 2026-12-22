@@ -1,0 +1,36 @@
+#!/usr/bin/python3
+"""The command line tool:  ./agentbox run --task T --policy P --out TRACE"""
+import time
+START = time.monotonic()    # the clock starts before anything else
+
+import signal
+# Hold back "stop" signals until the run has started and can record them.
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+import argparse
+import sys
+
+import runner
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agentbox")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="run one agent on one task")
+    run.add_argument("--task", required=True, help="task.json")
+    run.add_argument("--policy", required=True, help="policy.yaml")
+    run.add_argument("--out", required=True, help="where to write trace.json")
+    options = parser.parse_args()
+
+    try:
+        status = runner.run(options.task, options.policy, options.out, START)
+    except OSError as error:
+        print(f"agentbox: cannot write the trace: {error}", file=sys.stderr)
+        return 1
+    print(f"{status}: trace written to {options.out}")
+    return {"error": 1, "stopped": 130}.get(status, 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

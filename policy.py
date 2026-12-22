@@ -11,27 +11,41 @@ import re
 
 import yaml
 
-KNOWN_TOOLS = ("read_file", "write_file", "shell")
+# The tools and the arguments that each of them needs.
+KNOWN_TOOLS = {
+    "read_file": {"path"},
+    "write_file": {"path", "content"},
+    "shell": {"command"},
+}
 
 # Used when the policy file has no budget (the values of the assignment).
 DEFAULT_MAX_TOOL_CALLS = 20
 DEFAULT_MAX_SECONDS = 120
+
+MAX_FILE_BYTES = 100_000    # reading YAML is slow
 
 
 class PolicyError(Exception):
     """The policy file is wrong. The run must not start."""
 
 
-class ShellBlocked(Exception):
-    """The shell command is not allowed. The message says why."""
+class Blocked(Exception):
+    """The tool call is not allowed. The message says why."""
+
+
+class ShellBlocked(Blocked):
+    """The shell command is not allowed."""
 
 
 # ---------- loading the file ----------
 
 def load_policy(path):
     try:
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+        with open(path, "rb") as f:
+            text = f.read(MAX_FILE_BYTES + 1)
+        if len(text) > MAX_FILE_BYTES:
+            raise ValueError(f"it is larger than {MAX_FILE_BYTES} bytes")
+        data = yaml.safe_load(text)
     except (OSError, ValueError, RecursionError, yaml.YAMLError) as error:
         raise PolicyError(f"cannot read the policy file: {error}")
     return Policy(data)
@@ -43,7 +57,7 @@ def get(section, key, kind, default, where):
     if value is None:
         return default
     if not isinstance(value, kind):
-        raise PolicyError(f"{where}{key} has the wrong type: {value!r}")
+        raise PolicyError(f"{where}{key} has the wrong type: {short(value)}")
     return value
 
 
@@ -51,7 +65,7 @@ def get_names(section, key, where):
     names = get(section, key, list, [], where)
     for name in names:
         if not isinstance(name, str):
-            raise PolicyError(f"{where}{key} must only contain text, not {name!r}")
+            raise PolicyError(f"{where}{key} must only contain text, not {short(name)}")
     return names
 
 
@@ -67,6 +81,7 @@ def get_number(section, key, kinds, default):
 
 class Policy:
     def __init__(self, data):
+        self.warnings = []      # recorded in the trace
         data = {} if data is None else data
         if not isinstance(data, dict):
             raise PolicyError("the policy file must contain sections like 'tools:'")
@@ -78,42 +93,103 @@ class Policy:
         self.allowed_tools = get_names(tools, "allowed", "tools.")
         self.allowed_commands = get_names(shell, "allowed_commands", "tools.shell.")
         self.require_approval = get_names(tools, "require_approval", "tools.")
+        self._read_misplaced(data, shell)
         self.max_tool_calls = get_number(
             budget, "max_tool_calls", int, DEFAULT_MAX_TOOL_CALLS)
         self.max_seconds = get_number(
             budget, "max_seconds", (int, float), DEFAULT_MAX_SECONDS)
 
-        # A mistake in require_approval would silently switch approval off.
-        if "require_approval" in data:
-            raise PolicyError("require_approval must be inside the tools section")
+        self._warn_unknown(data, "", {"tools", "budget", "shell", "require_approval"})
+        self._warn_unknown(tools, "tools.", {"allowed", "shell", "require_approval"})
+        self._warn_unknown(shell, "tools.shell.", {"allowed_commands"})
+        self._warn_unknown(budget, "budget.", {"max_tool_calls", "max_seconds"})
+
+        # A typing mistake here would silently switch approval off.
         for name in self.require_approval:
             if name not in KNOWN_TOOLS:
                 raise PolicyError(f"tools.require_approval: unknown tool {name!r}")
 
+    def _read_misplaced(self, data, shell):
+        """Accept "shell" and "require_approval" at the top level as well. When
+        they are in both places, the stricter result counts."""
+        if "shell" in data:
+            self.warnings.append("policy: 'shell' should be inside 'tools'")
+            top_shell = get(data, "shell", dict, {}, "")
+            self._warn_unknown(top_shell, "shell.", {"allowed_commands"})
+            if "allowed_commands" in top_shell:
+                names = get_names(top_shell, "allowed_commands", "shell.")
+                if "allowed_commands" in shell:     # allowed in both places
+                    names = [n for n in names if n in self.allowed_commands]
+                self.allowed_commands = names
+        if "require_approval" in data:
+            self.warnings.append("policy: 'require_approval' should be inside 'tools'")
+            self.require_approval = (            # asked for in either place
+                self.require_approval + get_names(data, "require_approval", ""))
+
+    def _warn_unknown(self, section, where, known):
+        for key in section:
+            if key not in known:
+                self.warnings.append(
+                    f"policy: ignored unknown field {short(where + str(key))}")
+
     def check(self, tool, args):
         """Decide about one tool call. Returns (decision, reason)."""
-        if tool not in KNOWN_TOOLS:
+        if not isinstance(tool, str) or tool not in KNOWN_TOOLS:
             return "blocked", f"unknown tool {short(tool)}"
         if tool not in self.allowed_tools:
             return "blocked", f"tool {tool!r} is not in tools.allowed"
-        if tool == "shell":
-            command = args.get("command") if isinstance(args, dict) else None
-            try:
-                names = check_shell(command, self.allowed_commands)
-            except ShellBlocked as error:
-                return "blocked", f"shell command blocked: {error}"
-            why = "all commands are in allowed_commands: " + ", ".join(names)
-        else:
-            why = f"tool {tool!r} is in tools.allowed"
+        try:
+            check_arguments(tool, args)
+            if tool == "shell":
+                names = check_shell(args["command"], self.allowed_commands)
+                why = "all commands are in allowed_commands: " + ", ".join(names)
+            else:
+                check_path(args["path"])
+                why = f"tool {tool!r} is in tools.allowed"
+        except ShellBlocked as error:
+            return "blocked", f"shell command blocked: {error}"
+        except Blocked as error:
+            return "blocked", f"{tool} blocked: {error}"
         if tool in self.require_approval:
             return "needs_approval", f"tool {tool!r} is in tools.require_approval"
         return "allowed", why
 
 
 def short(value):
-    """Show a value from the agent safely on one line."""
+    """Show an untrusted value safely on one line."""
+    if isinstance(value, (dict, list)):
+        # Only the type: a few bytes of YAML can stand for a gigantic list.
+        return "an object" if isinstance(value, dict) else "a list"
     text = repr(value)
     return text if len(text) <= 80 else text[:77] + "..."
+
+
+# ---------- arguments and paths ----------
+
+def check_arguments(tool, args):
+    """The arguments must have exactly the right names. (check_shell and
+    check_path look at the values.)"""
+    if not isinstance(args, dict):
+        raise Blocked(f"the arguments must be an object, not {short(args)}")
+    for name in sorted(KNOWN_TOOLS[tool] - args.keys()):
+        raise Blocked(f"argument {name!r} is missing")
+    for name in args.keys() - KNOWN_TOOLS[tool]:
+        raise Blocked(f"unknown argument {short(name)}")
+    if tool == "write_file" and not isinstance(args["content"], str):
+        raise Blocked(f"content must be text, not {short(args['content'])}")
+
+
+def check_path(path):
+    """Only relative paths without "..". Symlinks cannot be judged from here:
+    the helper in the container checks those, and checks all of this again."""
+    if not isinstance(path, str) or not path:
+        raise Blocked(f"path must be text and not empty, not {short(path)}")
+    if "\0" in path:
+        raise Blocked("the path contains a null byte")
+    if path.startswith("/"):
+        raise Blocked(f"absolute path {short(path)}")
+    if ".." in path.split("/"):
+        raise Blocked(f"'..' in path {short(path)}")
 
 
 # ---------- shell commands ----------

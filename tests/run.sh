@@ -18,9 +18,11 @@ export -f run_one
     echo "test_network.py"
     echo "test_policy.py PolicyTests"
     echo "test_policy.py FuzzTests"
-    for file in test_limits.py test_cleanup.py test_tools.py; do
-        class=$(grep -oP '^class \K\w+' $file)
-        grep -oP 'def \Ktest_\w+' $file | sed "s/^/$file $class./"
+    # One line per test, for example: test_limits.py LimitTests.test_named_pipe
+    for file in test_limits.py test_cleanup.py test_tools.py test_runner.py; do
+        awk -v file=$file '/^class / {split($2, name, "("); class = name[1]}
+            /^    def test_/ {split($2, name, "("); print file, class "." name[1]}' $file
     done
-} | xargs -P 4 -L 1 bash -c 'run_one "$@"' _ \
-    && echo "ALL PASSED" || { echo "SOME FAILED"; exit 1; }
+} | xargs -P 4 -L 1 bash -c 'run_one "$@"' _
+failed=$?
+[ $failed -eq 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; exit 1; }
