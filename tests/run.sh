@@ -25,4 +25,6 @@ export -f run_one
     done
 } | xargs -P 4 -L 1 bash -c 'run_one "$@"' _
 failed=$?
+# This one starts 7 agents by itself, so it runs alone.
+run_one test_parallel.py || failed=1
 [ $failed -eq 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; exit 1; }
