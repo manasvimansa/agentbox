@@ -1,131 +1,116 @@
 # Design
 
-## 1. Architecture
+## 1. How it is put together
 
-AgentBox runs one agent on one task. The agent may use three tools —
-`read_file`, `write_file` and `shell` — and every tool call is checked on the
-host and then carried out inside a locked-down Docker container.
+AgentBox runs an agent on a single task. The agent can reach for three tools. `Read_file`, `write_file` and `shell`.. Each time it does, the host checks the request first and then the work happens inside a locked-down Docker container.
 
-The parts:
+The pieces:
 
-- **`agentbox`** — the command line. Starts the clock, blocks stop-signals until
-  the run can record them, and calls the runner.
-- **`model.py`** — the "brain". Today a scripted model that plays fixed turns.
-  A real LLM would be another class with the same `next_turn` method.
-- **`runner.py`** — the main loop. For each turn: check time, ask the model,
-  count the call, check the policy, maybe ask a human, run the tool, record it.
-- **`policy.py`** — the rules, checked on the host before the call.
-- **`sandbox.py`** — one workspace folder and one container per run.
-- **`container_helper.py`** — runs *inside* the container and does the file and
-  shell work.
-- **`trace.py`** — writes `trace.json` through a temp file and rename.
+- **`agentbox`**. The command line. It starts the clock, holds back stop-signals until the run can note them down and calls the runner.
 
-A tool call travels like this:
+- **`model.py`**. The "brain". Now it is a scripted model that plays set turns. A real LLM would just be another class with the next_turn` method.
+
+- **`runner.py`**. The loop. For every turn: check the time, ask the model, tally the call, check the policy, maybe ask a person, run the tool, write it down.
+
+- **`policy.py`**. The rules, checked on the host before the call.
+
+- **`sandbox.py`**. One workspace. One container for each run.
+
+- **`container_helper.py`**. Runs *inside* the container. Does the file and shell work.
+
+- **`trace.py`**. Writes `trace.json` by way of a temp file and a rename.
+
+A tool call moves along like this:
 
 ```
+
 model turn
-  -> runner: time check, then call-count check
-  -> policy.check(tool, args) on the HOST
-       blocked        -> recorded, run continues
-       needs_approval -> ask the terminal (within max_seconds)
-       allowed        -> sandbox.call_tool(tool, args)
-                           -> docker exec, request sent over STDIN (never argv)
-                           -> container_helper does the work (second path check)
-                           -> JSON result back
-  -> trace records llm, tool_call, policy_decision, tool_result
-  -> result handed to the next turn
+
+-> runner: time check, call-count check
+
+-> policy.check(tool, args) on the HOST
+
+blocked        -> recorded, run continues
+
+needs_approval -> ask the terminal (within max_seconds)
+
+allowed        -> sandbox.call_tool(tool, args)
+
+-> docker exec, request sent over STDIN (never argv)
+
+-> container_helper does the work (second path check)
+
+-> JSON result back
+
+-> trace records llm, tool_call, policy_decision, tool_result
+
+-> result handed to the next turn
+
 ```
 
-The host never opens a workspace file while the agent runs. It passes a JSON
-request through `docker exec` stdin and reads a JSON answer back, like notes
-through a slot. So nothing the agent writes ever lands on a host command line.
+The host never opens a workspace file while the agent is running. It sends a JSON request through `docker exec` stdin. Reads a JSON answer back, like passing notes through a slot. So nothing the agent writes ever ends up on a host command line.
 
-## 2. Isolation
+## 2. Keeping things apart
 
-Each run gets a unique id, a private workspace folder
-(`runs/<id>/workspace`, or a temp folder if `runs/` is read-only), and its own
-container named `agentbox-<id>`. Only that one folder is mounted, so two agents
-cannot see each other's files or processes. This is why running 3, 5 or more
-agents at once needs no extra code.
+Every run gets its id, its own private workspace folder (`runs/<id>/workspace` or a temp folder if `runs/` is read-only) and its own container named `agentbox-<id>`. Only that one folder is mounted,. Two agents cannot see each others files or processes. That is why running 3, 5 or more agents at once needs no code.
 
-The container starts with:
+The container comes up with:
 
-- `--network none` — no network card but loopback; no route to the host.
-- `--read-only` plus a small `--tmpfs /tmp` (noexec, nosuid, nodev) — the only
-  writable place is the mounted workspace.
-- `--user <uid>:<gid>` of the host user, set at runtime, so files stay owned by
-  the normal user. `--cap-drop ALL` and `--security-opt no-new-privileges`.
-- `--pids-limit 128`, `--memory 512m`, `--cpus 1`, `--shm-size 16m`, and ulimits
-  on file size (20 MB), open files and core dumps.
+- `--network none`. No network card except loopback; no route to the host.
+
+- `--read-plus a small `--tmpfs /tmp` (noexec, nosuid, nodev). The mounted workspace is the only place you can write.
+
+- `--user <uid>:<gid>` of the host user, set at runtime, so files stay owned by the user. `--Cap-drop ALL`. --Security-opt no-new-privileges`.
+
+- `--pids-limit 128`, `--memory 512m`, `--cpus 1`, `--shm-size 16m` and ulimits on file size (20 MB), open files and core dumps.
+
 - The Docker socket is never mounted.
 
-The helper runs with `python3 -I` from a folder outside the workspace, so a
-planted `json.py` can never be imported. Process 1 in the container exits by
-itself about 10 s after the deadline, so even if the host program is killed, the
-container cannot live forever.
+The helper runs with `python3 -I` from a folder outside the workspace, so a planted `json.py` can never be imported. Process 1 in the container exits on its own 10 s after the deadline, so even if the host program is killed, the container cannot live forever.
 
-Workspaces are limited to 1000 files and 100 MB total. After a run the host
-removes symlinks that could point outside, plus pipes and sockets.
+Workspaces are capped at 1000 files and 100 MB in total. After a run the host removes symlinks that could point outside, plus pipes and sockets.
 
-## 3. Policy enforcement
+## 3. How the policy is enforced
 
-Every rule is checked in code, never by asking the model nicely. The order is:
-**tool not allowed → bad shell command / bad path → approval → allowed.** The
-system fails closed: a missing section allows nothing.
+Every rule is checked in code, never by asking the model. The order is: **tool not allowed → bad shell command / bad path → approval → allowed.** The system fails closed: a missing section allows nothing.
 
-- **tools.allowed** — checked in `policy.py` on the host. An unlisted tool is
-  blocked.
-- **shell allowed_commands** — the host parses the whole command line one
-  character at a time, splits it at `|`, `||`, `&&` and `;`, and requires every
-  command's first word to be a bare, listed name. Substitution, redirection,
-  background `&` and newlines are refused. Anything it cannot parse for certain
-  is blocked.
-- **paths** — the host rejects absolute paths and `..`. The helper in the
-  container checks again with `realpath`, refusing anything that resolves
-  outside the workspace or is not a regular file. Two layers, host first.
-- **require_approval** — the host asks the terminal, bounded by `max_seconds`.
-  With no terminal, the call is recorded as `needs_approval` and not executed.
-- **budget** — the runner counts every tool call, blocked ones included, and
-  stops at `max_tool_calls`. The host enforces `max_seconds` from the clock by
-  killing the container, even mid-command or mid-approval.
+- **tools.allowed**. Checked in `policy.py` on the host. An unlisted tool is blocked.
 
-The real boundary is the container, because `python3` inside it can do anything
-the kernel allows; the policy just decides what gets that far.
+- **shell allowed_commands**. The host reads the command line one character at a time, splits it at `|`, `||`, `&&` and `;` and requires every commands first word to be a bare, listed name. Substitution, redirection, background `&` and newlines are refused. Anything it cannot parse for certain is blocked.
 
-## 4. Known weaknesses
+- **paths**. The host rejects paths and `..`. The helper in the container checks again with `realpath`, refusing anything that resolves outside the workspace or is not a file. Two layers, host
 
-- **Shared kernel.** The container shares the host's Linux kernel. A kernel
-  escape bug would break the isolation. A VM would close this; a container will
-  not.
-- **Brief workspace overflow.** The host checks workspace size a few times a
-  second while a call runs. A fast writer can go a little over 100 MB in the
-  gap before the host notices and stops the run. The one-file ulimit (20 MB)
-  caps how fast.
-- **Approval is terminal-only.** Approval works only when a real person is at
-  the terminal. There is no web or queue approver, so a non-interactive run can
-  never approve — by design it refuses, which is safe but limiting.
-- **A trusted task author.** The author picks the policy and can widen it, and
-  can always spend the whole budget they set. The container still contains them,
-  but the policy is only as tight as they write it.
-- **A real LLM is not defended at the prompt level.** Today's model is a script,
-  so file content cannot persuade it. A future LLM could be talked into trying
-  things; the container and policy would contain the actions, not the intent.
+- **require_approval**. The host asks the terminal, bounded by `max_seconds`. With no terminal, the call is recorded as `needs_approval`. Not executed.
+
+- **budget**. The runner counts every tool call, blocked ones included and stops at `max_tool_calls`. The host enforces `max_seconds` from the clock by killing the container, mid-command or mid-approval.
+
+The real boundary is the container, because `python3` inside it can do anything the kernel allows; the policy just decides what gets that far.
+
+## 4. Where it is weak
+
+- ** kernel.** The container shares the hosts Linux kernel. A kernel escape bug would break the isolation. A VM would close this; a container will not.
+
+- **Brief workspace overflow.** The host checks workspace size a few times a second while a call runs. A fast writer can go an over 100 MB in the gap before the host notices and stops the run. The one-file ulimit (20 MB) caps how fast.
+
+- **Approval is terminal-.** Approval works when a real person is at the terminal. There is no web or queue approver, so a non-interactive run can never approve. By design it refuses, which is safe but limiting.
+
+- **A trusted task author.** The author picks the policy. Can widen it and can always spend the whole budget they set. The container still holds them in,. The policy is only as tight as they write it.
+
+- **A real LLM is not defended at the level.** Todays model is a script, so file content cannot talk it into things. A future LLM could be talked into trying things; the container and policy would hold back the actions, not the intent.
 
 ## 5. What I would do next
 
 In priority order:
 
-1. **Stronger isolation.** Run under gVisor or a microVM (Firecracker) to remove
-   the shared-kernel risk — the biggest gap.
-2. **Hard disk quota.** Give each workspace its own quota or loopback filesystem,
-   so overflow is impossible rather than merely caught quickly.
-3. **A real LLM behind the model interface**, with the policy and container
-   unchanged, plus a `--max-output` and clearer per-tool schemas.
-4. **Approval beyond the terminal** — a pluggable approver (web, queue) so
-   non-interactive runs can still get a human yes/no.
-5. **Replay.** A `replay` command that re-reads a trace step by step, since the
-   trace already records every decision.
+1. **Stronger isolation.** Run under gVisor. A microVM (Firecracker) to remove the shared-kernel risk. The biggest gap.
 
----
+2. **Hard disk quota.** Give each workspace its quota or loopback filesystem, so overflow is impossible rather than merely caught quickly.
 
-Word count: 1039 words.
+3. **A LLM behind the model interface**, with the policy and container unchanged, plus a `--max-output` and clearer per-tool schemas.
+
+4. **Approval beyond the terminal**. An approver (web, queue) so non-interactive runs can still get a human yes/no.
+
+5. **Replay.** A `replay` command that re-reads a trace step by step, since the trace already records every decision.
+
+
+
